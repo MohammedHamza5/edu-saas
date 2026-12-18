@@ -58,7 +58,7 @@ def clean_watermark_and_whiten(im: Image.Image, preserve_faint_strokes: bool = F
     else:
         bg_lum = 215
 
-    base_cutoff = max(154, min(205, bg_lum - (45 if preserve_faint_strokes else 51)))
+    base_cutoff = max(150, min(200, bg_lum - (47 if preserve_faint_strokes else 54)))
     dark_floor = 75
 
     out = bytearray(n)
@@ -70,7 +70,13 @@ def clean_watermark_and_whiten(im: Image.Image, preserve_faint_strokes: bool = F
         max_rb = max(rv, bv)
         min_gb = min(gv, bv)
         tint = max_rb - min_gb
-        depink = min_gb + (tint * 55 // 100 if tint > 6 else 0)
+        # Red/pink diagonal watermarks have strong R > G,B tint while dark graph strokes are neutral.
+        if rv > gv + 8 and rv > bv + 6:
+            depink = min_gb + (tint * 80 // 100)
+        elif tint > 6:
+            depink = min_gb + (tint * 60 // 100)
+        else:
+            depink = min_gb
 
         if depink >= base_cutoff:
             out[i] = 255
@@ -131,14 +137,37 @@ def _col_ink_counts(gray: Image.Image, y0: int, y1: int) -> list[int]:
     return cols
 
 
+def _count_horizontal_runs(gray: Image.Image, x0: int, x1: int, y_start: int, y_end: int) -> int:
+    """Counts distinct horizontal ink segments projected across rows [y_start, y_end)."""
+    w, _ = gray.size
+    raw = gray.tobytes()
+    runs = 0
+    in_run = False
+    for x in range(x0, x1):
+        has_ink = False
+        for y in range(y_start, y_end):
+            if raw[y * w + x] < 220:
+                has_ink = True
+                break
+        if has_ink and not in_run:
+            runs += 1
+            in_run = True
+        elif not has_ink:
+            in_run = False
+    return runs
+
+
 def smart_refine_figure_crop(full_page_im: Image.Image, seed_bbox: BoundingBox) -> Image.Image:
     """Refines an LLM seed bounding box using pixel-level whitespace valleys & UI-chrome stripping.
 
     1. Cleans watermarks on the full page first so background == pure white (255).
-    2. Expands seed_bbox outward whenever an edge cuts through non-white ink (e.g. clipped axis labels or bottom table row).
-    3. Strips top Bluebook 'Mark for Review' / dashed header bands and bottom stray paragraph text lines separated by whitespace valleys.
+    2. Expands seed_bbox outward whenever an edge cuts through non-white ink (including tall clipped
+       axes/parabolas and narrow detached top axis labels like 'y').
+    3. Strips top Bluebook 'Mark for Review' / '[ABC]' / dashed header dividers regardless of where
+       the question sits on the page (top of landscape or middle of 2-up portrait PDFs).
+    4. Strips bottom stray paragraph text lines separated by whitespace valleys.
     """
-    cleaned_page = clean_watermark_and_whiten(full_page_im, preserve_faint_strokes=True)
+    cleaned_page = clean_watermark_and_whiten(full_page_im, preserve_faint_strokes=False)
     gray = cleaned_page.convert("L")
     w, h = gray.size
 
@@ -152,11 +181,12 @@ def smart_refine_figure_crop(full_page_im: Image.Image, seed_bbox: BoundingBox) 
     if seed_bbox.xmin >= 490:
         x0 = max(int(0.505 * w), x0)
 
+    box_w = max(1, x1 - x0)
     counts, spans = _row_ink_stats(gray, x0, x1)
 
     # Step A: Expand y1 DOWNWARD ONLY if seed ymax cut through ink or landed within 5px of clipped tick labels
     if any(c > 2 for c in counts[max(y0, y1 - 3) : min(h, y1 + 6)]):
-        max_expand_down = min(h, y1 + int(0.10 * h))
+        max_expand_down = min(h, y1 + int(0.14 * h))
         cur_y = y1
         consecutive_white = 0
         while cur_y < max_expand_down:
@@ -170,16 +200,77 @@ def smart_refine_figure_crop(full_page_im: Image.Image, seed_bbox: BoundingBox) 
             cur_y += 1
         y1 = max(y0 + 20, min(h, cur_y + 2))
 
-    # Step B: Expand y0 UPWARD slightly ONLY if y0 cuts directly through the top border/arrow of the figure
-    min_expand_up = max(int(0.04 * h), y0 - int(0.05 * h))
-    while y0 > min_expand_up and counts[y0] > 2:
-        if y0 < int(0.17 * h) and spans[y0] > int(0.40 * w):
-            break
-        y0 -= 1
+    # Step B1: Expand y0 UPWARD if seed ymin cut through continuous figure ink (e.g. tall y-axis / parabola).
+    # Allow up to 25% of page height so severely under-estimated ymin recovers the entire graph,
+    # stopping cleanly at the first whitespace valley or wide dashed/header divider.
+    min_expand_up = max(0, y0 - int(0.25 * h))
+    if any(c > 2 for c in counts[max(0, y0 - 2) : min(y1, y0 + 4)]):
+        while y0 > min_expand_up and counts[y0] > 2:
+            if spans[y0] > int(0.55 * box_w) and _count_horizontal_runs(gray, x0, x1, max(0, y0 - 2), min(h, y0 + 3)) >= 8:
+                y0 += 1
+                break
+            y0 -= 1
 
-    # Step C: Strip detached wide top Bluebook UI chrome ('Mark for Review' / dashed rule '- - - -')
-    # NEVER strip narrow figure labels (like 'b' above a parallel line) or non-landscape top content!
-    box_w = max(1, x1 - x0)
+    # Step B2: Narrow Top-Label Bridge — catches detached narrow axis labels (like 'y' above y-axis arrow)
+    # separated by a small whitespace gap (<= 18px) without ever pulling in wide prose or Bluebook headers.
+    max_label_span = max(48, int(0.20 * box_w))
+    for _ in range(2):
+        # Skip whitespace gap immediately above y0 (up to 18px)
+        probe = y0 - 1
+        gap = 0
+        while probe >= min_expand_up and counts[probe] <= 1 and gap < 18:
+            probe -= 1
+            gap += 1
+        if probe < min_expand_up or counts[probe] <= 1:
+            break
+        # Measure the candidate ink band above the gap
+        b_top = probe
+        max_span = 0
+        while b_top >= min_expand_up and counts[b_top] > 1:
+            max_span = max(max_span, spans[b_top])
+            b_top -= 1
+        b_height = probe - b_top
+        if 2 <= b_height <= 32 and max_span <= max_label_span:
+            y0 = max(0, b_top + 1)
+        else:
+            break
+
+    # Step C: Position-independent Bluebook UI chrome stripper ('Mark for Review' / '[ABC]' / dashed rule).
+    # Works whether the question is at the top of a landscape page OR in the lower half of a 2-up portrait PDF!
+    crop_h = max(1, y1 - y0)
+    # First: scan the top 35% of the crop for a detached horizontal dashed divider (- - - - - -).
+    # If found, strip EVERYTHING above and including the dashed divider (removes 'Mark for Review' + 'ABC' + rule).
+    scan_limit = y0 + int(0.35 * crop_h)
+    cur = y0
+    while cur < scan_limit:
+        while cur < scan_limit and counts[cur] <= 2:
+            cur += 1
+        if cur >= scan_limit:
+            break
+        b_end = cur
+        max_b_span = 0
+        while b_end < y1 and counts[b_end] > 2:
+            max_b_span = max(max_b_span, spans[b_end])
+            b_end += 1
+        b_h = b_end - cur
+        g_end = b_end
+        while g_end < y1 and counts[g_end] <= 2:
+            g_end += 1
+        g_h = g_end - b_end
+        rem_h = y1 - g_end
+        if (
+            b_h <= 10
+            and g_h >= 3
+            and rem_h >= 45
+            and max_b_span >= int(0.45 * box_w)
+            and _count_horizontal_runs(gray, x0, x1, cur, b_end) >= 6
+        ):
+            y0 = g_end
+            cur = g_end
+            continue
+        cur = g_end
+
+    # Second: keep top-of-landscape-page chrome guard for header bands where the dashed line was outside seed_bbox
     is_landscape = w > int(h * 1.15)
     for _ in range(3):
         while y0 < y1 - 20 and counts[y0] <= 2:

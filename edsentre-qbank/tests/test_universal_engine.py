@@ -383,3 +383,70 @@ def test_worker_runner_drain_mode_processes_queue_and_exits(monkeypatch) -> None
     assert processed == 1
     assert any(func == "complete_job" and p["p_job_id"] == "job-a" for func, p in rpc_calls)
 
+
+def test_smart_refine_recovers_clipped_tall_graph_and_top_y_label() -> None:
+    """Reproduces M2 Q2 (tall y-axis clipped at top) & M1 Q1 (detached 'y' label above arrow)."""
+    from PIL import Image, ImageDraw
+
+    from core.universal.image_cleaner import smart_refine_figure_crop
+    from core.universal.models import BoundingBox
+
+    im = Image.new("RGB", (800, 1000), (255, 255, 255))
+    draw = ImageDraw.Draw(im)
+    # Detached narrow 'y' label at y=160..176 above the y-axis arrow (gap=10px)
+    draw.rectangle((394, 160, 406, 176), fill=(15, 15, 15))
+    # Tall y-axis from y=186 down to y=560 + horizontal x-axis at y=420
+    draw.rectangle((397, 186, 403, 560), fill=(15, 15, 15))
+    draw.rectangle((220, 417, 580, 423), fill=(15, 15, 15))
+
+    # LLM seed_bbox starts too low at ymin=340 (15.4% below the top of the y-axis!)
+    seed = BoundingBox(ymin=340, xmin=210, ymax=565, xmax=590)
+    refined = smart_refine_figure_crop(im, seed)
+    # Must recover the full 400px height (y=160..560) + 32px padding -> height >= 420
+    assert refined.height >= 420
+
+
+def test_smart_refine_strips_bluebook_chrome_in_lower_half_of_portrait_page() -> None:
+    """Reproduces M2 Q11: Bluebook 'Mark for Review' + dashed rule inside a 2-up portrait page."""
+    from PIL import Image, ImageDraw
+
+    from core.universal.image_cleaner import smart_refine_figure_crop
+    from core.universal.models import BoundingBox
+
+    im = Image.new("RGB", (800, 1100), (255, 255, 255))
+    draw = ImageDraw.Draw(im)
+    # Question 2 starts at y=550 (50% down a portrait page): header bar + dashed rule
+    draw.rectangle((100, 560, 260, 582), fill=(30, 30, 30))  # [11] Mark for Review
+    draw.rectangle((660, 560, 710, 582), fill=(30, 30, 30))  # [ABC] icon
+    for x in range(100, 710, 24):
+        draw.rectangle((x, 594, x + 14, 597), fill=(40, 40, 40))  # dashed rule
+    # Actual dot plot sits at y=650..810 (160px tall)
+    draw.rectangle((140, 780, 660, 785), fill=(15, 15, 15))
+    for cx in (220, 300, 380, 460, 540):
+        draw.ellipse((cx - 8, 655, cx + 8, 765), fill=(20, 20, 20))
+
+    seed = BoundingBox(ymin=500, xmin=100, ymax=760, xmax=900)
+    refined = smart_refine_figure_crop(im, seed)
+    # Header + dashed rule (y=560..597) stripped -> refined height should be ~160 + 32px pad (< 215px)
+    assert 150 <= refined.height <= 215
+
+
+def test_watermark_cleaner_erases_medium_pink_overlay_and_keeps_dark_axes() -> None:
+    from PIL import Image
+
+    from core.universal.image_cleaner import clean_watermark_and_whiten
+
+    im = Image.new("RGB", (120, 120), (215, 215, 215))
+    # Medium-pink '@Jo' watermark residue
+    for y in range(20, 45):
+        for x in range(20, 60):
+            im.putpixel((x, y), (195, 130, 130))
+    # Dark neutral axis stroke
+    for y in range(60, 100):
+        im.putpixel((60, y), (28, 28, 28))
+
+    cleaned = clean_watermark_and_whiten(im, preserve_faint_strokes=False)
+    assert cleaned.getpixel((35, 30)) == (255, 255, 255)
+    assert cleaned.getpixel((60, 80))[0] < 40
+
+

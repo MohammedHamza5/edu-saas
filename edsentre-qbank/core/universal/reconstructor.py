@@ -54,8 +54,11 @@ STRICT RECONSTRUCTION LAWS:
    - If 2 consecutive pages are given (either scrolled screenshots OR a multi-question booklet question whose options/body spilled onto the top of the next page), merge ONLY the target question seamlessly into ONE complete question!
    - In 2-column option grids (like ExamView `a. ... c. ... / b. ... d. ...`), ALWAYS normalize and sort option keys strictly as uppercase `A`, `B`, `C`, `D`!
 
-2. PURE LATEX FORMATTING:
+2. VERBATIM TRANSCRIPTION & PURE LATEX FORMATTING:
+   - STRICT VERBATIM LAW: Transcribe the exact printed wording of the question and options word-for-word in the exact printed order (if a standalone equation appears ABOVE the text, keep it ABOVE the text; if inline, keep it inline). NEVER paraphrase, rewrite, reorder sentences, or invent introductory filler phrases like "The system of equations is given by:" or "The equation is given by:".
+   - Preserve exact mathematical vertex/prime notation and conjunctions (e.g., `$P$, $Q$, $R$, and $S$ correspond to $P'$, $Q'$, $R'$, and $S'$`).
    - Wrap EVERY inline mathematical expression, variable ($x$, $y$, $a$), number with units/degrees ($45^\\circ$), inequality ($0 \\le x \\le 6$), fraction ($\\frac{7}{10}$), root ($\\sqrt[3]{n^4}$), or prime notation ($P'Q'R'S'$) in single dollar signs `$...$`.
+   - Keep plain English prose units (like "centimeters", "grams", "miles") OUTSIDE `$...$` as normal text.
    - Wrap standalone centered equations in `$$...$$` on their own line inside `stem_latex`.
    - For Reading/Writing questions with a reading passage on the left/top and a question prompt on the right/bottom: put the reading passage in `passage_latex`, and the question prompt in `stem_latex`. For Math questions, leave `passage_latex` empty `""` and put the entire math problem in `stem_latex`.
    - Do NOT duplicate a graph or data table as ASCII text inside `stem_latex` if you set `has_visual = true` — `cleaned_figure_path` will render the crisp table/graph image right above `stem_latex`!
@@ -66,7 +69,7 @@ STRICT RECONSTRUCTION LAWS:
    - Set `has_visual = true` ONLY if the question itself contains an essential graph, scatterplot, parabola, dot plot, geometric figure, or data table.
    - NEVER set `has_visual = true` for plain equations or for the left-side "Student-produced response directions" example table!
    - `visual_page_index`: 0-based index into the provided images for this question where the graph/table is most complete and uncut.
-   - `visual_bbox`: `[ymin, xmin, ymax, xmax]` tightly enclosing ONLY the graph (including axis labels x, y, numbers) or the question's data table — EXCLUDING the question paragraph and EXCLUDING options A-D!
+   - `visual_bbox`: `[ymin, xmin, ymax, xmax]` enclosing the ENTIRE graph (including top arrowhead, top `y` axis label, all tick numbers, and bottom `x` axis label) or the complete data table — EXCLUDING the Bluebook "Mark for Review" / "[ABC]" header bar, the dashed divider line, the question paragraph, and options A-D!
    - `question_crop_bbox`: `[ymin, xmin, ymax, xmax]` on the best page enclosing the clean question stem + options (excluding top "Mark for Review" bar, left SPR directions, and Desmos overlay).
 
 4. INDEPENDENT STEP-BY-STEP SOLVING:

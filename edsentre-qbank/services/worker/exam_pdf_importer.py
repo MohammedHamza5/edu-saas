@@ -25,6 +25,7 @@ from core.universal.reconstructor import (
 )
 
 _logger = logging.getLogger(__name__)
+PIPELINE_CACHE_VERSION = "v2"
 
 
 def classify_verification_tier(
@@ -183,7 +184,11 @@ def handle_import_exam_pdf(
 
     _update_progress("downloading")
     pdf_bytes = sb.sb_download(storage_bucket, storage_path)
-    cache_rel = f"qb_imports_cache/{sha256}_{section_filter.lower()}.json" if sha256 else None
+    cache_rel = (
+        f"qb_imports_cache/{PIPELINE_CACHE_VERSION}_{sha256}_{section_filter.lower()}.json"
+        if sha256
+        else None
+    )
 
     reconstructed: ReconstructedExamDocument | None = None
     figure_storage_map: dict[int, str] = {}
