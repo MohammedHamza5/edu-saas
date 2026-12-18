@@ -242,13 +242,15 @@ def test_handle_import_exam_pdf_creates_strict_draft(tmp_path: object) -> None:
                 ),
             ],
         ).model_dump(),
-        "figures": {},
+        "figures": {"1": "crops/imports/t-1/prev/q1.png"},
     }
     import json as _json
 
     def fake_download(bucket: str, path: str) -> bytes:
         if "qb_imports_cache" in path:
             return _json.dumps(cached_doc).encode("utf-8")
+        if path.endswith(".png"):
+            return b"\x89PNG\r\n\x1a\nfake"
         return b"%PDF-1.4 fake"
 
     def fake_insert(table: str, row: dict) -> dict:
@@ -256,6 +258,8 @@ def test_handle_import_exam_pdf_creates_strict_draft(tmp_path: object) -> None:
         return {"id": f"{table}-id-1"}
 
     def fake_insert_many(table: str, rows: list[dict]) -> list[dict]:
+        # Enforce PostgREST PGRST102 rule: all objects in bulk insert must have identical keys
+        assert len({frozenset(r.keys()) for r in rows}) == 1
         batch_inserts.append((table, rows))
         return [{"id": f"{table}-{i}", "sort_order": r.get("sort_order", i + 1)} for i, r in enumerate(rows)]
 
@@ -299,6 +303,42 @@ def test_handle_import_exam_pdf_creates_strict_draft(tmp_path: object) -> None:
     assert q_batch[1]["image_meta"]["verification_tier"] == "red"
     assert result["counts"] == {"green": 1, "yellow": 0, "red": 1}
     assert result["status"] == "draft"
+
+
+def test_sb_insert_many_normalizes_heterogeneous_keys_for_postgrest(monkeypatch) -> None:
+    from services.worker import runner
+
+    monkeypatch.setattr(runner, "SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setattr(runner, "SERVICE_ROLE_KEY", "sb_secret_fake")
+
+    captured: dict = {}
+
+    class _FakeResp:
+        ok = True
+        status_code = 201
+        text = "[]"
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> list[dict]:
+            return [{"id": "q-1"}, {"id": "q-2"}]
+
+    def fake_post(url: str, headers: dict, json: list[dict], timeout: int):
+        captured["json"] = json
+        return _FakeResp()
+
+    monkeypatch.setattr(runner.requests, "post", fake_post)
+    runner.sb_insert_many(
+        "exam_questions",
+        [
+            {"question_text": "Q1", "image_url": "crops/q1.png"},
+            {"question_text": "Q2"},
+        ],
+    )
+    assert len({frozenset(r.keys()) for r in captured["json"]}) == 1
+    assert captured["json"][0]["image_url"] == "crops/q1.png"
+    assert captured["json"][1]["image_url"] is None
 
 
 def test_worker_auth_headers_support_legacy_jwt_and_sb_secret(monkeypatch) -> None:

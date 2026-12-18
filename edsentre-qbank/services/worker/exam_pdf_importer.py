@@ -411,10 +411,9 @@ def handle_import_exam_pdf(
                 "question_type": q.question_type,
                 "points": 1,
                 "sort_order": idx,
+                "image_url": figure_storage_map.get(q.global_index),
                 "image_meta": build_question_image_meta(q, filename),
             }
-            if q.global_index in figure_storage_map:
-                q_payload["image_url"] = figure_storage_map[q.global_index]
             q_rows_payload.append(q_payload)
 
         inserted_qs = sb.sb_insert_many("exam_questions", q_rows_payload)

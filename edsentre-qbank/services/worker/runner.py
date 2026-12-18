@@ -103,12 +103,17 @@ def sb_insert(table: str, row: dict[str, Any]) -> dict[str, Any]:
 def sb_insert_many(table: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     if not rows:
         return []
+    # PostgREST PGRST102 requires every object in a bulk insert array to share identical keys.
+    all_keys = list(dict.fromkeys(k for row in rows for k in row))
+    normalized_rows = [{k: row.get(k) for k in all_keys} for row in rows]
     r = requests.post(
         f"{SUPABASE_URL}/rest/v1/{table}",
         headers=_json_headers(),
-        json=rows,
+        json=normalized_rows,
         timeout=30,
     )
+    if not r.ok:
+        logger.error("sb_insert_many(%s) failed (%s): %s", table, r.status_code, r.text[:500])
     r.raise_for_status()
     data = r.json()
     return data if isinstance(data, list) else []
