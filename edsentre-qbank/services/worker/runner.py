@@ -40,12 +40,24 @@ PIPELINE_VERSION = "1.0.0-reconstruct"
 POLL_INTERVAL_SECS = int(os.environ.get("WORKER_POLL_INTERVAL", "5"))
 WORKER_ID = os.environ.get("WORKER_ID", f"worker-{socket.gethostname()}-{os.getpid()}")
 
-HEADERS = {
-    "apikey": SERVICE_ROLE_KEY,
-    "Authorization": f"Bearer {SERVICE_ROLE_KEY}",
-    "Content-Type": "application/json",
-    "Prefer": "return=representation",
-}
+
+def _auth_headers() -> dict[str, str]:
+    """Supabase auth headers supporting legacy JWT service_role and opaque sb_secret_ keys.
+
+    Opaque `sb_secret_...` keys are not JWTs and must only be sent via `apikey`.
+    """
+    headers = {"apikey": SERVICE_ROLE_KEY}
+    if not SERVICE_ROLE_KEY.startswith("sb_"):
+        headers["Authorization"] = f"Bearer {SERVICE_ROLE_KEY}"
+    return headers
+
+
+def _json_headers() -> dict[str, str]:
+    return {
+        **_auth_headers(),
+        "Content-Type": "application/json",
+        "Prefer": "return=representation",
+    }
 
 
 def _require_supabase_config() -> None:
@@ -60,7 +72,7 @@ def sb_rpc(func: str, params: dict[str, Any]) -> dict[str, Any]:
     """يستدعي Supabase RPC function."""
     r = requests.post(
         f"{SUPABASE_URL}/rest/v1/rpc/{func}",
-        headers=HEADERS,
+        headers=_json_headers(),
         json=params,
         timeout=15,
     )
@@ -79,7 +91,7 @@ def sb_rpc(func: str, params: dict[str, Any]) -> dict[str, Any]:
 def sb_insert(table: str, row: dict[str, Any]) -> dict[str, Any]:
     r = requests.post(
         f"{SUPABASE_URL}/rest/v1/{table}",
-        headers={**HEADERS, "Prefer": "return=representation"},
+        headers=_json_headers(),
         json=row,
         timeout=15,
     )
@@ -93,7 +105,7 @@ def sb_insert_many(table: str, rows: list[dict[str, Any]]) -> list[dict[str, Any
         return []
     r = requests.post(
         f"{SUPABASE_URL}/rest/v1/{table}",
-        headers={**HEADERS, "Prefer": "return=representation"},
+        headers=_json_headers(),
         json=rows,
         timeout=30,
     )
@@ -105,7 +117,7 @@ def sb_insert_many(table: str, rows: list[dict[str, Any]]) -> list[dict[str, Any
 def sb_update(table: str, row_id: str, values: dict[str, Any]) -> None:
     r = requests.patch(
         f"{SUPABASE_URL}/rest/v1/{table}?id=eq.{row_id}",
-        headers={**HEADERS, "Prefer": "return=minimal"},
+        headers={**_json_headers(), "Prefer": "return=minimal"},
         json=values,
         timeout=15,
     )
@@ -116,10 +128,7 @@ def sb_download_storage(bucket: str, path: str) -> bytes:
     """يُنزّل ملفاً من Supabase Storage باستخدام service_role."""
     r = requests.get(
         f"{SUPABASE_URL}/storage/v1/object/{bucket}/{path}",
-        headers={
-            "apikey": SERVICE_ROLE_KEY,
-            "Authorization": f"Bearer {SERVICE_ROLE_KEY}",
-        },
+        headers=_auth_headers(),
         timeout=60,
     )
     r.raise_for_status()
@@ -131,8 +140,7 @@ def sb_upload_storage(bucket: str, path: str, data: bytes, mime: str = "image/pn
     r = requests.post(
         f"{SUPABASE_URL}/storage/v1/object/{bucket}/{path}",
         headers={
-            "apikey": SERVICE_ROLE_KEY,
-            "Authorization": f"Bearer {SERVICE_ROLE_KEY}",
+            **_auth_headers(),
             "Content-Type": mime,
             "x-upsert": "true",
         },

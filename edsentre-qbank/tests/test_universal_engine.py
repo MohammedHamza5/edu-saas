@@ -301,6 +301,20 @@ def test_handle_import_exam_pdf_creates_strict_draft(tmp_path: object) -> None:
     assert result["status"] == "draft"
 
 
+def test_worker_auth_headers_support_legacy_jwt_and_sb_secret(monkeypatch) -> None:
+    from services.worker import runner
+
+    monkeypatch.setattr(runner, "SERVICE_ROLE_KEY", "eyJhbGciOi.fake.jwt")
+    legacy = runner._auth_headers()
+    assert legacy["apikey"] == "eyJhbGciOi.fake.jwt"
+    assert legacy["Authorization"] == "Bearer eyJhbGciOi.fake.jwt"
+
+    monkeypatch.setattr(runner, "SERVICE_ROLE_KEY", "sb_secret_fake")
+    opaque = runner._auth_headers()
+    assert opaque["apikey"] == "sb_secret_fake"
+    assert "Authorization" not in opaque
+
+
 def test_worker_runner_drain_mode_processes_queue_and_exits(monkeypatch) -> None:
     from services.worker import runner
 
