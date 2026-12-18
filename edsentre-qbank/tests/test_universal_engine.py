@@ -450,3 +450,118 @@ def test_watermark_cleaner_erases_medium_pink_overlay_and_keeps_dark_axes() -> N
     assert cleaned.getpixel((60, 80))[0] < 40
 
 
+def test_sanitize_latex_preserves_multiple_currency_amounts_on_same_line() -> None:
+    """Reproduces M1 Q14: multiple bare $ amounts on one line must stay escaped \\$, never become math."""
+    raw = (
+        "The total cost is $950, plus $50 for each hour, up to $1,250. "
+        "Also keep $6, 6, 12, 16, 35$ and $x = 5$ and $75$ untouched."
+    )
+    out = sanitize_latex_text(raw)
+    assert r"\$950, plus \$50 for each hour, up to \$1,250." in out
+    assert "$6, 6, 12, 16, 35$" in out
+    assert "$x = 5$" in out
+    assert "$75$" in out
+
+
+def test_strip_duplicate_markdown_table_removes_pipe_and_tabular_tables() -> None:
+    """Reproduces M1 Q21: duplicate Markdown/tabular table stripped when figure image is attached."""
+    from core.universal.reconstructor import strip_duplicate_markdown_table
+
+    stem = (
+        "| $x$ | $y$ |\n"
+        "| --- | --- |\n"
+        "| 0 | 18 |\n"
+        "| 2 | 24 |\n"
+        "| 4 | 30 |\n\n"
+        "The table shows three values of $x$ and their corresponding values of $y$."
+    )
+    cleaned = strip_duplicate_markdown_table(stem)
+    assert "|" not in cleaned
+    assert "The table shows three values of $x$" in cleaned
+
+
+def test_smart_refine_preserves_centered_axis_title_and_strips_wide_prose() -> None:
+    """Reproduces M2 Q11 ('Orbital period (days)') and M1 Q9 bottom row preservation."""
+    from PIL import Image, ImageDraw
+
+    from core.universal.image_cleaner import smart_refine_figure_crop
+    from core.universal.models import BoundingBox
+
+    im = Image.new("RGB", (800, 900), (255, 255, 255))
+    draw = ImageDraw.Draw(im)
+    # Main dot plot body y=120..300 (height=180)
+    draw.rectangle((140, 120, 660, 300), fill=(20, 20, 20))
+    # Centered axis title 'Orbital period (days)' at y=324..344 (gap=24px, width=220px < 68% of 560)
+    draw.rectangle((290, 324, 510, 344), fill=(20, 20, 20))
+
+    seed = BoundingBox(ymin=120, xmin=150, ymax=395, xmax=850)
+    refined = smart_refine_figure_crop(im, seed)
+    # Must KEEP the axis title (120..344 = 224px + 32px pad = 256px)
+    assert refined.height >= 245
+
+    # Now add wide question paragraph prose separated by a 46px valley below y=344
+    draw.rectangle((130, 390, 670, 410), fill=(20, 20, 20))
+    draw.rectangle((130, 422, 650, 442), fill=(20, 20, 20))
+    seed2 = BoundingBox(ymin=120, xmin=150, ymax=505, xmax=850)
+    refined2 = smart_refine_figure_crop(im, seed2)
+    # Must STRIP the wide prose below y=390 while STILL keeping the axis title up to y=344!
+    assert 245 <= refined2.height <= 270
+
+
+def test_reconstructor_recovers_scrolled_clipped_figure_from_top_page(tmp_path) -> None:
+    """Reproduces M2 Q2: scrolled page 1 with ymin<=45 triggers automatic recovery from page 0."""
+    from PIL import Image, ImageDraw
+
+    from core.universal.models import LogicalQuestionUnit
+    from core.universal.reconstructor import UniversalHybridReconstructor
+
+    im0 = Image.new("RGB", (800, 1000), (255, 255, 255))
+    ImageDraw.Draw(im0).rectangle((220, 180, 580, 560), fill=(15, 15, 15))
+    im1 = Image.new("RGB", (800, 1000), (255, 255, 255))
+    ImageDraw.Draw(im1).rectangle((220, 0, 580, 220), fill=(15, 15, 15))
+
+    calls = {"n": 0}
+
+    class _FakeGateway:
+        def generate_json(self, **_kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return {
+                    "printed_question_number": 2,
+                    "question_type": "multiple_choice",
+                    "passage_latex": "",
+                    "stem_latex": "Which system of equations is represented by the graph?",
+                    "options": [{"key": "A", "text": "$y=x$"}, {"key": "B", "text": "$y=2x$"}],
+                    "has_visual": True,
+                    "visual_type": "graph",
+                    "visual_page_index": 1,
+                    "visual_bbox": [5, 250, 240, 750],
+                    "ai_solved_answer": "A",
+                    "detected_anomalies": [],
+                }
+            return {"has_complete_visual": True, "visual_bbox": [175, 260, 565, 740]}
+
+    rec = UniversalHybridReconstructor(gateway=_FakeGateway())  # type: ignore[arg-type]
+    unit = LogicalQuestionUnit(
+        unit_id="u-24",
+        section_name="Math",
+        module_number=2,
+        target_question_number=2,
+        page_numbers=[81, 82],
+    )
+    q = rec._process_single_unit(
+        global_index=24,
+        unit=unit,
+        images=[im0, im1],
+        raw_ev_rel_paths=["p81.png", "p82.png"],
+        answer_key_map={make_answer_slot_key("Math", 2, 2): "A"},
+        figures_dir=tmp_path / "figs",
+        fallbacks_dir=tmp_path / "fb",
+        output_dir=tmp_path,
+    )
+    assert q.visual_source_page == 81
+    assert "scrolled_figure_recovered_from_top_page" in q.detected_anomalies
+    assert calls["n"] == 2
+
+
+

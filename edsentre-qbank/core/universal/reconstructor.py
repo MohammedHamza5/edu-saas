@@ -68,8 +68,8 @@ STRICT RECONSTRUCTION LAWS:
 3. PRECISION VISUAL BOUNDING BOXES (0..1000 normalized [ymin, xmin, ymax, xmax]):
    - Set `has_visual = true` ONLY if the question itself contains an essential graph, scatterplot, parabola, dot plot, geometric figure, or data table.
    - NEVER set `has_visual = true` for plain equations or for the left-side "Student-produced response directions" example table!
-   - `visual_page_index`: 0-based index into the provided images for this question where the graph/table is most complete and uncut.
-   - `visual_bbox`: `[ymin, xmin, ymax, xmax]` enclosing the ENTIRE graph (including top arrowhead, top `y` axis label, all tick numbers, and bottom `x` axis label) or the complete data table — EXCLUDING the Bluebook "Mark for Review" / "[ABC]" header bar, the dashed divider line, the question paragraph, and options A-D!
+   - `visual_page_index`: 0-based index into the provided images for this question where the graph/table is most complete and uncut. CRITICAL MULTI-PAGE SCROLL RULE: When 2 images are given for ONE scrolled question (Image 0 = TOP/FIRST page, Image 1 = SCROLLED CONTINUATION), if the graph/table appears on Image 0, you MUST set `visual_page_index = 0` and compute `visual_bbox` on Image 0 — NEVER pick Image 1 where the top of the graph is scrolled off-screen!
+   - `visual_bbox`: `[ymin, xmin, ymax, xmax]` enclosing the ENTIRE graph (including top arrowhead, top `y` axis label, all tick numbers, bottom `x` axis label, and any centered axis title below the axis such as "Orbital period (days)") or the complete data table (including every row down to the bottom border) — EXCLUDING the Bluebook "Mark for Review" / "[ABC]" header bar, the dashed divider line, the question paragraph, and options A-D!
    - `question_crop_bbox`: `[ymin, xmin, ymax, xmax]` on the best page enclosing the clean question stem + options (excluding top "Mark for Review" bar, left SPR directions, and Desmos overlay).
 
 4. INDEPENDENT STEP-BY-STEP SOLVING:
@@ -129,6 +129,13 @@ def sanitize_latex_text(text: str) -> str:
     s = re.sub(r"\$\\\$+\$?\s*([0-9][0-9,\.]*)\$,\$", r"\\$\1,", s)
     s = re.sub(r"\$\\\$+\$?\s*([0-9][0-9,\.]*)\$", r"\\$\1", s)
     s = re.sub(r"\$\\+\$\s*([0-9][0-9,\.]*)", r"\\$\1", s)
+    # Escape bare prose currency ($950, $50, $1,250.50) BEFORE math_span_re so two prices on the
+    # same line (e.g. "$950, plus $50 for each") are never swallowed as a single $...$ math span!
+    s = re.sub(
+        r"(?<!\\)(?<!\$)\$(?!\$)([0-9][0-9,]*(?:\.[0-9]+)?)(?=\s+(?:[A-Za-z]{2,}|a\s+[A-Za-z])|,\s+[A-Za-z]|[.;:!?)\]]|\s*$)",
+        r"\\$\1",
+        s,
+    )
     # Match true unescaped math spans (?<!\\)\$ ... (?<!\\)\$
     math_span_re = re.compile(r"(\$\$[\s\S]+?\$\$|(?<!\\)\$(?:\\.|[^$\\\n])+?(?<!\\)\$)")
     out_parts: list[str] = []
@@ -144,6 +151,42 @@ def sanitize_latex_text(text: str) -> str:
     tail = re.sub(r"(?<!\\)\$([0-9][0-9,\.]*)", r"\\$\1", tail)
     out_parts.append(tail)
     return "".join(out_parts)
+
+
+def strip_duplicate_markdown_table(text: str) -> str:
+    """Removes duplicate Markdown pipe tables or LaTeX tabular blocks when a figure crop is attached."""
+    if not text:
+        return ""
+    # Remove LaTeX \begin{tabular}...\end{tabular} blocks
+    cleaned = re.sub(
+        r"\$\$?\s*\\begin\{(?:tabular|array)\}[\s\S]*?\\end\{(?:tabular|array)\}\s*\$\$?",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        r"\\begin\{tabular\}[\s\S]*?\\end\{tabular\}",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    # Remove Markdown pipe tables (contiguous lines starting/containing | with a |---| separator row)
+    lines = cleaned.splitlines()
+    out_lines: list[str] = []
+    i = 0
+    n = len(lines)
+    sep_re = re.compile(r"^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$")
+    while i < n:
+        if "|" in lines[i] and i + 1 < n and sep_re.match(lines[i + 1]):
+            i += 2
+            while i < n and "|" in lines[i] and lines[i].strip():
+                i += 1
+            continue
+        out_lines.append(lines[i])
+        i += 1
+    result = "\n".join(out_lines)
+    result = re.sub(r"\n{3,}", "\n\n", result).strip()
+    return result
 
 
 def _parse_bbox(raw: Any) -> BoundingBox | None:
@@ -348,7 +391,14 @@ class UniversalHybridReconstructor:
         for i, im in enumerate(images):
             buf = BytesIO()
             im.save(buf, format="JPEG", quality=92)
-            img_parts.append(make_text_part(f"Image {i} (PDF Page {unit.page_numbers[i]}):"))
+            role_note = ""
+            if len(images) > 1 and unit.multi_question_slot_index is None:
+                role_note = (
+                    " — TOP/FIRST PAGE (use this page for visual_page_index=0 if figure is here)"
+                    if i == 0
+                    else " — SCROLLED CONTINUATION (top of figure may be clipped)"
+                )
+            img_parts.append(make_text_part(f"Image {i} (PDF Page {unit.page_numbers[i]}{role_note}):"))
             img_parts.append(make_image_part(buf.getvalue(), "image/jpeg"))
 
         parsed = self.gateway.generate_json(
@@ -416,7 +466,10 @@ class UniversalHybridReconstructor:
             parsed = tie_parsed
             ai_ans = str(parsed.get("ai_solved_answer") or "").strip() or ai_ans
             options = [
-                ExtractedOption(key=str(o.get("key", "")).strip(), text=str(o.get("text", "")).strip())
+                ExtractedOption(
+                    key=str(o.get("key", "")).strip(),
+                    text=sanitize_latex_text(str(o.get("text", "")).strip()),
+                )
                 for o in (parsed.get("options") or [])
                 if str(o.get("key", "")).strip()
             ]
@@ -488,13 +541,49 @@ class UniversalHybridReconstructor:
         v_bbox = _parse_bbox(parsed.get("visual_bbox"))
         v_page_idx = min(len(images) - 1, max(0, int(parsed.get("visual_page_index") or 0)))
 
+        # Deterministic multi-page scroll guard: if the model picked a scrolled continuation page
+        # (v_page_idx > 0) where the figure touches the top edge (ymin <= 45, i.e. clipped by scroll),
+        # re-locate the complete uncut figure on Image 0!
+        if (
+            has_visual
+            and v_bbox is not None
+            and len(images) > 1
+            and unit.multi_question_slot_index is None
+            and v_page_idx > 0
+            and v_bbox.ymin <= 45
+        ):
+            try:
+                buf0 = BytesIO()
+                images[0].save(buf0, format="JPEG", quality=92)
+                reloc = self.gateway.generate_json(
+                    parts=[
+                        make_text_part(
+                            "Locate the COMPLETE uncut graph/table on this TOP page (Image 0). "
+                            "Return ONLY JSON: {\"has_complete_visual\": true|false, \"visual_bbox\": [ymin, xmin, ymax, xmax]} "
+                            "normalized 0..1000 enclosing the full figure including top arrowhead, y-axis label, and bottom axis title."
+                        ),
+                        make_image_part(buf0.getvalue(), "image/jpeg"),
+                    ],
+                    system_instruction="You are a precise exam figure bounding-box locator. Return ONLY valid JSON.",
+                    tier="fast",
+                    max_output_tokens=256,
+                    timeout_sec=35,
+                )
+                reloc_bbox = _parse_bbox(reloc.get("visual_bbox"))
+                if reloc.get("has_complete_visual") and reloc_bbox is not None:
+                    v_page_idx = 0
+                    v_bbox = reloc_bbox
+                    anomalies.append("scrolled_figure_recovered_from_top_page")
+            except (RuntimeError, ValueError):
+                pass
+
         cleaned_fig_rel: str | None = None
         if has_visual and v_bbox is not None:
             fig_im = crop_normalized_bbox(
                 images[v_page_idx],
                 v_bbox,
                 clean_watermarks=True,
-                preserve_faint_strokes=True,
+                preserve_faint_strokes=False,
                 margin_norm=10,
                 smart_figure_snap=True,
             )
@@ -531,6 +620,12 @@ class UniversalHybridReconstructor:
             else (0.72 if status == "conflict_flagged" else 0.88)
         )
 
+        final_stem = sanitize_latex_text(str(parsed.get("stem_latex") or ""))
+        if has_visual and cleaned_fig_rel is not None:
+            deduped = strip_duplicate_markdown_table(final_stem)
+            if deduped:
+                final_stem = deduped
+
         return ReconstructedQuestion(
             global_index=global_index,
             section_name=unit.section_name,
@@ -539,7 +634,7 @@ class UniversalHybridReconstructor:
             source_pages=unit.page_numbers,
             question_type=q_type,  # type: ignore[arg-type]
             passage_latex=sanitize_latex_text(str(parsed.get("passage_latex") or "")),
-            stem_latex=sanitize_latex_text(str(parsed.get("stem_latex") or "")),
+            stem_latex=final_stem,
             options=options,
             has_visual=has_visual,
             visual_type=v_type,  # type: ignore[arg-type]

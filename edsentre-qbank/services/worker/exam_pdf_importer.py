@@ -25,7 +25,7 @@ from core.universal.reconstructor import (
 )
 
 _logger = logging.getLogger(__name__)
-PIPELINE_CACHE_VERSION = "v2"
+PIPELINE_CACHE_VERSION = "v3"
 
 
 def classify_verification_tier(

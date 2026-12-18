@@ -302,13 +302,17 @@ def smart_refine_figure_crop(full_page_im: Image.Image, seed_bbox: BoundingBox) 
         else:
             break
 
-    # Step D: Strip detached bottom paragraph text lines if seed_bbox overshot below the figure
-    # Scan the bottom 35% of [y0, y1] for a wide whitespace valley (>= 20px) where everything below consists only of text-height bands (<= 34px)
+    # Step D: Strip detached bottom paragraph text lines if seed_bbox overshot below the figure.
+    # Guard carefully so centered single-line axis titles (e.g. 'Orbital period (days)') and
+    # bottom table rows (e.g. 'x = 4') are NEVER stripped: require a wide valley (>= 38px) AND
+    # either wide paragraph prose (>= 68% of box width) or multiple detached text lines (>= 2).
     while y1 > y0 + 20 and counts[y1 - 1] <= 2:
         y1 -= 1
     search_top = y0 + int((y1 - y0) * 0.58)
     y_cursor = y1
     candidate_cut: int | None = None
+    detached_bands = 0
+    max_detached_span = 0
     while y_cursor > search_top:
         # Measure ink band ending at y_cursor
         b_start = y_cursor
@@ -318,11 +322,17 @@ def smart_refine_figure_crop(full_page_im: Image.Image, seed_bbox: BoundingBox) 
         if b_h > 36:
             # Hit the main figure body — stop scanning upward!
             break
+        band_span = max(spans[b_start:y_cursor], default=0)
+        detached_bands += 1
+        max_detached_span = max(max_detached_span, band_span)
         g_start = b_start
         while g_start > y0 and counts[g_start - 1] <= 2:
             g_start -= 1
         g_h = b_start - g_start
-        if g_h >= 20 and (g_start - y0) >= 70:
+        is_paragraph_prose = (max_detached_span >= int(0.68 * box_w)) or (
+            detached_bands >= 2 and max_detached_span >= int(0.55 * box_w)
+        )
+        if g_h >= 34 and (g_start - y0) >= 70 and is_paragraph_prose:
             candidate_cut = g_start
         y_cursor = g_start
     if candidate_cut is not None:
