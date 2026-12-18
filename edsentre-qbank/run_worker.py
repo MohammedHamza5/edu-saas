@@ -1,33 +1,45 @@
-"""
-نقطة الدخول لتشغيل الـ Worker.
-الاستخدام:
-  cd edsentre-qbank
-  python run_worker.py
-أو مع متغيرات البيئة:
-  $env:SUPABASE_URL="https://xxx.supabase.co"
-  $env:SUPABASE_SERVICE_ROLE_KEY="eyJ..."
-  python run_worker.py
-"""
+"""Worker entrypoint running the qb_jobs polling loop alongside an HTTP health & wake server."""
+
+from __future__ import annotations
+
+import json
 import os
-import sys
-from pathlib import Path
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-# أضف المجلد الأصلي لـ sys.path
-sys.path.insert(0, str(Path(__file__).parent))
+_WAKE_EVENT = threading.Event()
 
-# تحميل .env إذا كانت موجودة
-env_file = Path(__file__).parent.parent / ".env"
-if env_file.exists():
-    for line in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, value = line.partition("=")
-        key = key.strip()
-        value = value.strip().strip('"').strip("'")
-        if key not in os.environ:
-            os.environ[key] = value
-    print(f"[run_worker] Loaded .env from {env_file}")
 
-from services.worker.runner import main
-main()
+class _HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        _WAKE_EVENT.set()
+        payload = json.dumps({"status": "ok", "service": "edsentre-qbank-worker"}).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def do_POST(self) -> None:
+        self.do_GET()
+
+    def log_message(self, format: str, *args: object) -> None:
+        return
+
+
+def _start_health_server() -> ThreadingHTTPServer | None:
+    port_str = os.environ.get("PORT", "").strip()
+    if not port_str:
+        return None
+    port = int(port_str)
+    server = ThreadingHTTPServer(("0.0.0.0", port), _HealthHandler)
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    return server
+
+
+if __name__ == "__main__":
+    _start_health_server()
+    from services.worker.runner import main
+
+    main()

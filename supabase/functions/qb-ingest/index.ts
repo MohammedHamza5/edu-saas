@@ -36,12 +36,206 @@ const SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
 const ANON_KEY = Deno.env.get("SUPABASE_ANON_KEY")!;
 const GEMINI_API_KEY = Deno.env.get("GEMINI_API_KEY") ?? "";
 
-const PIPELINE_VERSION = "2.0.0-gemini-direct";
+const PIPELINE_VERSION = "2.1.0-hybrid-draft";
 const STORAGE_BUCKET = "qb-documents";
+const IMPORT_PDF_BUCKET = "group-content";
 
 // gemini-flash-latest — مجاني + يدعم الـ PDF مباشرة
 const GEMINI_MODEL = "gemini-flash-latest";
 const GEMINI_API_URL = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${GEMINI_API_KEY}`;
+
+async function handleJsonExamPdfImport(
+  req: Request,
+  adminClient: ReturnType<typeof createClient>,
+  userId: string,
+  tenantId: string
+): Promise<Response> {
+  let payload: Record<string, unknown>;
+  try {
+    payload = await req.json() as Record<string, unknown>;
+  } catch {
+    return jsonError("VALIDATION_ERROR", "Invalid JSON payload", 400);
+  }
+
+  const storagePath = String(payload.storage_path ?? "").trim();
+  const storageBucket = String(payload.storage_bucket ?? IMPORT_PDF_BUCKET).trim();
+  const originalFilename = String(payload.original_filename ?? "exam.pdf").trim();
+  const sha256 = String(payload.sha256 ?? "").trim();
+  const groupId = String(payload.group_id ?? "").trim();
+  const folderIdRaw = payload.folder_id ? String(payload.folder_id).trim() : null;
+  const answerKeyPath = payload.answer_key_storage_path
+    ? String(payload.answer_key_storage_path).trim()
+    : null;
+  const examTitle = String(payload.exam_title ?? originalFilename.replace(/\.[^.]+$/, "")).trim();
+  const examCategory = String(payload.exam_category ?? "real_test").trim();
+  const sectionFilter = String(payload.section_filter ?? "math").trim();
+  const splitModules = Boolean(payload.split_modules ?? false);
+  const durationMinutes = Number(payload.duration_minutes ?? 60) || 60;
+
+  if (!storagePath || !groupId || !sha256) {
+    return jsonError("VALIDATION_ERROR", "storage_path, group_id, and sha256 are required", 400);
+  }
+
+  // Anti-IDOR storage path check: must stay strictly inside caller's tenant prefix
+  const expectedPrefix = `qb_imports/${tenantId}/`;
+  if (!storagePath.startsWith(expectedPrefix)) {
+    return jsonError("NOT_AUTHORIZED", "Storage path outside tenant boundary", 403);
+  }
+  if (answerKeyPath && !answerKeyPath.startsWith(expectedPrefix)) {
+    return jsonError("NOT_AUTHORIZED", "Answer key path outside tenant boundary", 403);
+  }
+
+  // Anti-IDOR group ownership check
+  const { data: groupRow, error: groupErr } = await adminClient
+    .from("groups")
+    .select("id, tenant_id")
+    .eq("id", groupId)
+    .eq("tenant_id", tenantId)
+    .maybeSingle();
+
+  if (groupErr || !groupRow) {
+    return jsonError("NOT_AUTHORIZED", "Group not found in your academy", 403);
+  }
+
+  // Anti-IDOR optional folder ownership check
+  if (folderIdRaw) {
+    const { data: folderRow, error: folderErr } = await adminClient
+      .from("exam_folders")
+      .select("id, tenant_id")
+      .eq("id", folderIdRaw)
+      .eq("tenant_id", tenantId)
+      .maybeSingle();
+    if (folderErr || !folderRow) {
+      return jsonError("NOT_AUTHORIZED", "Folder not found in your academy", 403);
+    }
+  }
+
+  const cacheKey = `import_exam_pdf:${tenantId}:${sha256}:${crypto.randomUUID()}`;
+  const jobPayload = {
+    tenant_id: tenantId,
+    uploader_id: userId,
+    group_id: groupId,
+    folder_id: folderIdRaw,
+    storage_bucket: storageBucket,
+    storage_path: storagePath,
+    answer_key_storage_path: answerKeyPath,
+    original_filename: originalFilename,
+    sha256: sha256,
+    exam_title: examTitle,
+    exam_category: examCategory,
+    section_filter: sectionFilter,
+    split_modules: splitModules,
+    duration_minutes: durationMinutes,
+  };
+
+  const initialProgress = {
+    stage: "queued",
+    done_questions: 0,
+    total_questions: 0,
+    total_pages: 0,
+  };
+
+  // Insert job with optional 0128 columns (gracefully degrades if migration 0128 is pending)
+  let jobRow: { id: string } | null = null;
+  const fullInsert = await adminClient
+    .from("qb_jobs")
+    .insert({
+      tenant_id: tenantId,
+      kind: "import_exam_pdf",
+      payload: jobPayload,
+      status: "pending",
+      cache_key: cacheKey,
+      requested_by: userId,
+      progress: initialProgress,
+    })
+    .select("id")
+    .single();
+
+  if (fullInsert.error) {
+    const fallbackInsert = await adminClient
+      .from("qb_jobs")
+      .insert({
+        tenant_id: tenantId,
+        kind: "import_exam_pdf",
+        payload: jobPayload,
+        status: "pending",
+        cache_key: cacheKey,
+      })
+      .select("id")
+      .single();
+    if (fallbackInsert.error || !fallbackInsert.data) {
+      return jsonError("DB_ERROR", `Failed to queue PDF import job: ${fallbackInsert.error?.message}`, 500);
+    }
+    jobRow = fallbackInsert.data;
+  } else {
+    jobRow = fullInsert.data;
+  }
+
+  let dispatchedWorker = false;
+  let workerMode = "queue_only";
+
+  // 1) Optional GitHub Actions On-Demand Runner dispatch ($0/mo free cloud worker)
+  const ghToken = (Deno.env.get("GITHUB_WORKFLOW_TOKEN") ?? "").trim();
+  if (ghToken) {
+    const ghRepo = (Deno.env.get("GITHUB_WORKER_REPO") ?? "MohammedHamza5/edu-saas").trim();
+    const ghWorkflow = (Deno.env.get("GITHUB_WORKER_WORKFLOW") ?? "qbank_pdf_worker.yml").trim();
+    const ghRef = (Deno.env.get("GITHUB_WORKER_REF") ?? "main").trim();
+    const ghUrl = `https://api.github.com/repos/${ghRepo}/actions/workflows/${ghWorkflow}/dispatches`;
+    try {
+      const ghRes = await fetch(ghUrl, {
+        method: "POST",
+        headers: {
+          "Authorization": `Bearer ${ghToken}`,
+          "Accept": "application/vnd.github+json",
+          "X-GitHub-Api-Version": "2022-11-28",
+          "Content-Type": "application/json",
+          "User-Agent": "edsentre-qb-ingest",
+        },
+        body: JSON.stringify({
+          ref: ghRef,
+          inputs: {
+            reason: `job:${jobRow.id}`,
+          },
+        }),
+        signal: AbortSignal.timeout(4500),
+      });
+      if (ghRes.ok) {
+        dispatchedWorker = true;
+        workerMode = "github_actions";
+      } else {
+        const errBody = await ghRes.text();
+        console.warn(`GitHub workflow dispatch warning (${ghRes.status}):`, errBody);
+      }
+    } catch (err) {
+      console.warn("Non-fatal GitHub dispatch warning:", err);
+    }
+  }
+
+  // 2) Optional HTTP wake trigger (Render / Railway / Hugging Face Worker)
+  const wakeUrl = (Deno.env.get("QBANK_WORKER_WAKE_URL") ?? "").trim();
+  if (wakeUrl) {
+    try {
+      const wakeRes = await fetch(wakeUrl, {
+        method: "POST",
+        signal: AbortSignal.timeout(3500),
+      });
+      if (wakeRes.ok) {
+        dispatchedWorker = true;
+        workerMode = workerMode === "github_actions" ? "github_actions+http_wake" : "http_wake";
+      }
+    } catch (err) {
+      console.warn("Non-fatal worker wake warning:", err);
+    }
+  }
+
+  return jsonOk({
+    job_id: jobRow.id,
+    status: "pending",
+    dispatched: dispatchedWorker,
+    worker_mode: workerMode,
+    message: "Exam PDF queued for hybrid reconstruction",
+  });
+}
 
 // ── Main Handler ─────────────────────────────────────────────────────────────
 Deno.serve(async (req: Request) => {
@@ -50,7 +244,8 @@ Deno.serve(async (req: Request) => {
     return new Response(null, {
       headers: {
         "Access-Control-Allow-Origin": "*",
-        "Access-Control-Allow-Headers": "authorization, content-type",
+        "Access-Control-Allow-Headers":
+          "authorization, x-client-info, apikey, content-type",
         "Access-Control-Allow-Methods": "POST, OPTIONS",
       },
     });
@@ -96,6 +291,11 @@ Deno.serve(async (req: Request) => {
   }
 
   const tenantId: string = userRow.tenant_id;
+
+  const contentTypeHdr = (req.headers.get("Content-Type") ?? "").toLowerCase();
+  if (contentTypeHdr.includes("application/json")) {
+    return handleJsonExamPdfImport(req, adminClient, user.id, tenantId);
+  }
 
   // ── 3. اقرأ الـ multipart form ───────────────────────────────────────────────
   let formData: FormData;
@@ -298,7 +498,7 @@ Deno.serve(async (req: Request) => {
         answer: q.answerConfidence ?? (q.correctAnswer ? 0.9 : 0.3),
       };
 
-      await adminClient.from("qb_question_revisions").insert({
+      const { error: revErr } = await adminClient.from("qb_question_revisions").insert({
         question_id: questionId,
         tenant_id: tenantId,
         rev_no: 1,
@@ -313,10 +513,21 @@ Deno.serve(async (req: Request) => {
         },
         content_hash: contentHash,
         created_by: user.id,
-        created_via: "ai_ingest",
+        created_via: "pipeline",
       });
 
+      if (revErr) {
+        console.error(`[qb-ingest] revision insert failed for ${questionId}:`, revErr.message);
+        await adminClient.from("qb_questions").delete().eq("id", questionId);
+        continue;
+      }
+
       savedQuestions.push({ id: questionId });
+    }
+
+    if (savedQuestions.length === 0 && extractedQuestions.length > 0) {
+      await adminClient.from("qb_documents").update({ status: "failed" }).eq("id", documentId);
+      return;
     }
 
     // ── 11. حدّث qb_documents status → done ─────────────────────────────────────
@@ -590,6 +801,8 @@ function jsonOk(body: unknown): Response {
     headers: {
       "Content-Type": "application/json",
       "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Headers":
+        "authorization, x-client-info, apikey, content-type",
     },
   });
 }
@@ -600,6 +813,8 @@ function jsonError(code: string, message: string, status: number): Response {
     headers: {
       "Content-Type": "application/json",
       "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Headers":
+        "authorization, x-client-info, apikey, content-type",
     },
   });
 }

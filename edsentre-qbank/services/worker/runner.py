@@ -34,8 +34,8 @@ logging.basicConfig(
 logger = logging.getLogger("qb_worker")
 
 # ── Config من environment ────────────────────────────────────────────────────
-SUPABASE_URL = os.environ["SUPABASE_URL"].rstrip("/")
-SERVICE_ROLE_KEY = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "").rstrip("/")
+SERVICE_ROLE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "")
 PIPELINE_VERSION = "1.0.0-reconstruct"
 POLL_INTERVAL_SECS = int(os.environ.get("WORKER_POLL_INTERVAL", "5"))
 WORKER_ID = os.environ.get("WORKER_ID", f"worker-{socket.gethostname()}-{os.getpid()}")
@@ -46,6 +46,13 @@ HEADERS = {
     "Content-Type": "application/json",
     "Prefer": "return=representation",
 }
+
+
+def _require_supabase_config() -> None:
+    if not SUPABASE_URL or not SERVICE_ROLE_KEY:
+        raise RuntimeError(
+            "SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be configured in the worker environment."
+        )
 
 # ── Supabase helpers ──────────────────────────────────────────────────────────
 
@@ -79,6 +86,20 @@ def sb_insert(table: str, row: dict[str, Any]) -> dict[str, Any]:
     r.raise_for_status()
     data = r.json()
     return data[0] if isinstance(data, list) and data else {}
+
+
+def sb_insert_many(table: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if not rows:
+        return []
+    r = requests.post(
+        f"{SUPABASE_URL}/rest/v1/{table}",
+        headers={**HEADERS, "Prefer": "return=representation"},
+        json=rows,
+        timeout=30,
+    )
+    r.raise_for_status()
+    data = r.json()
+    return data if isinstance(data, list) else []
 
 
 def sb_update(table: str, row_id: str, values: dict[str, Any]) -> None:
@@ -378,25 +399,76 @@ def handle_ingest_document(job: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _run_import_exam_pdf(job: dict[str, Any]) -> dict[str, Any]:
+    from services.worker.exam_pdf_importer import SupabaseRestAdapter, handle_import_exam_pdf
+
+    adapter = SupabaseRestAdapter(
+        sb_insert=sb_insert,
+        sb_insert_many=sb_insert_many,
+        sb_update=sb_update,
+        sb_download=sb_download_storage,
+        sb_upload=sb_upload_storage,
+    )
+    return handle_import_exam_pdf(job, adapter)
+
+
 HANDLERS = {
     "ingest_document": handle_ingest_document,
+    "import_exam_pdf": _run_import_exam_pdf,
 }
+
+
+def _is_drain_mode(explicit_drain: bool | None = None) -> bool:
+    if explicit_drain is not None:
+        return explicit_drain
+    if "--drain" in sys.argv:
+        return True
+    return os.environ.get("WORKER_DRAIN_MODE", "").strip().lower() in ("1", "true", "yes")
 
 
 # ── Main Loop ────────────────────────────────────────────────────────────────
 
-def main() -> None:
-    logger.info("Worker started: %s", WORKER_ID)
+def main(
+    drain: bool | None = None,
+    *,
+    poll_interval_secs: int | None = None,
+    drain_grace_polls: int | None = None,
+) -> int:
+    _require_supabase_config()
+    drain_mode = _is_drain_mode(drain)
+    sleep_secs = POLL_INTERVAL_SECS if poll_interval_secs is None else max(0, poll_interval_secs)
+    grace_limit = (
+        int(os.environ.get("WORKER_DRAIN_GRACE_POLLS", "2"))
+        if drain_grace_polls is None
+        else max(0, drain_grace_polls)
+    )
+
+    logger.info("Worker started: %s (drain=%s)", WORKER_ID, drain_mode)
     logger.info("Supabase URL: %s", SUPABASE_URL)
+
+    processed_count = 0
+    empty_polls = 0
+    consecutive_loop_errors = 0
 
     while True:
         try:
             job = sb_rpc("claim_next_job", {"p_worker_id": WORKER_ID})
+            consecutive_loop_errors = 0
 
             if not job or not job.get("id"):
-                time.sleep(POLL_INTERVAL_SECS)
+                if drain_mode:
+                    empty_polls += 1
+                    if empty_polls > grace_limit:
+                        logger.info(
+                            "Drain mode complete after processing %d job(s); exiting cleanly.",
+                            processed_count,
+                        )
+                        return processed_count
+                if sleep_secs > 0:
+                    time.sleep(sleep_secs)
                 continue
 
+            empty_polls = 0
             job_id: str = job["id"]
             kind: str = job["kind"]
             logger.info("Claimed job %s (kind=%s)", job_id, kind)
@@ -408,6 +480,7 @@ def main() -> None:
                     "p_error": f"No handler for kind '{kind}'",
                     "p_retry": False,
                 })
+                processed_count += 1
                 continue
 
             try:
@@ -416,6 +489,7 @@ def main() -> None:
                     "p_job_id": job_id,
                     "p_result": result,
                 })
+                processed_count += 1
                 logger.info("Job %s completed: %s", job_id, result)
 
             except Exception as exc:
@@ -427,10 +501,14 @@ def main() -> None:
                     "p_error": str(exc),
                     "p_retry": attempts < max_attempts,
                 })
+                processed_count += 1
 
         except Exception as exc:
-            logger.error("Worker loop error: %s", exc)
-            time.sleep(POLL_INTERVAL_SECS * 2)
+            consecutive_loop_errors += 1
+            logger.error("Worker loop error (%d): %s", consecutive_loop_errors, exc)
+            if drain_mode and consecutive_loop_errors >= 3:
+                raise RuntimeError(f"Worker aborted in drain mode after 3 loop errors: {exc}") from exc
+            time.sleep(max(1, sleep_secs * 2))
 
 
 if __name__ == "__main__":

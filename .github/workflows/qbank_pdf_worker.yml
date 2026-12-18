@@ -1,0 +1,60 @@
+name: QBank Exam PDF Worker (On-Demand)
+
+on:
+  workflow_dispatch:
+    inputs:
+      reason:
+        description: "Optional job ID or trigger source"
+        required: false
+        default: "manual"
+
+concurrency:
+  group: qbank-pdf-worker
+  cancel-in-progress: false
+
+jobs:
+  process-exam-pdfs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: edsentre-qbank
+    steps:
+      - name: Checkout worker source
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            edsentre-qbank
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "edsentre-qbank/pyproject.toml"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install .
+
+      - name: Drain queued exam PDF import jobs
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          GEMINI_API_KEYS: ${{ secrets.GEMINI_API_KEYS }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          PACING_MODE: ${{ vars.PACING_MODE || 'safe' }}
+          WORKER_DRAIN_MODE: "true"
+          WORKER_DRAIN_GRACE_POLLS: "2"
+          WORKER_POLL_INTERVAL: "5"
+        run: |
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_SERVICE_ROLE_KEY" ]; then
+            echo "::error::Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY in GitHub Repository Secrets."
+            exit 1
+          fi
+          if [ -z "$GEMINI_API_KEYS" ] && [ -z "$GEMINI_API_KEY" ]; then
+            echo "::error::Missing GEMINI_API_KEYS or GEMINI_API_KEY in GitHub Repository Secrets."
+            exit 1
+          fi
+          python -m services.worker.runner --drain

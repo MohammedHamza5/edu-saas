@@ -1,0 +1,294 @@
+"""Adaptive Page Renderer, Dual-Watermark Remover, and Smart Valley-Snapping Figure Cropper."""
+
+from __future__ import annotations
+
+from io import BytesIO
+from pathlib import Path
+
+import pymupdf as fitz
+from PIL import Image, ImageChops
+
+from core.universal.models import BoundingBox
+
+
+def extract_high_res_page_image(doc: fitz.Document, page_number: int) -> Image.Image:
+    """Extracts native-resolution raster image if page is pure image, else renders at 2.2x."""
+    page = doc[page_number - 1]
+    text_len = len(page.get_text("text").strip())  # type: ignore[no-untyped-call]
+    drawings_len = len(page.get_drawings())
+    imgs = page.get_images(full=True)  # type: ignore[no-untyped-call]
+
+    if text_len == 0 and drawings_len == 0 and len(imgs) == 1:
+        raw = doc.extract_image(imgs[0][0])  # type: ignore[no-untyped-call]
+        if raw and raw.get("image"):
+            return Image.open(BytesIO(raw["image"])).convert("RGB")
+
+    mat = fitz.Matrix(2.2, 2.2)  # type: ignore[no-untyped-call]
+    pix = page.get_pixmap(matrix=mat, alpha=False)
+    return Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+
+
+def render_fast_thumbnail(doc: fitz.Document, page_number: int, max_width: int = 768) -> Image.Image:
+    """Renders a lightweight thumbnail for fast batched structural classification."""
+    page = doc[page_number - 1]
+    scale = min(1.5, max_width / max(1.0, page.rect.width))
+    pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)  # type: ignore[no-untyped-call]
+    return Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+
+
+def clean_watermark_and_whiten(im: Image.Image, preserve_faint_strokes: bool = False) -> Image.Image:
+    """Removes colored (pink/red/blue) + grey watermarks and normalizes background to pure white."""
+    rgb = im.convert("RGB")
+    r_ch, g_ch, b_ch = rgb.split()
+    r_bytes = r_ch.tobytes()
+    g_bytes = g_ch.tobytes()
+    b_bytes = b_ch.tobytes()
+    n = len(g_bytes)
+
+    neutral_vals: list[int] = []
+    step = max(1, n // 4000)
+    for i in range(0, n, step):
+        rv, gv, bv = r_bytes[i], g_bytes[i], b_bytes[i]
+        if abs(rv - gv) <= 8 and abs(gv - bv) <= 8 and gv > 130:
+            neutral_vals.append(gv)
+
+    if neutral_vals:
+        neutral_vals.sort()
+        bg_lum = neutral_vals[int(len(neutral_vals) * 0.75)]
+    else:
+        bg_lum = 215
+
+    base_cutoff = max(154, min(205, bg_lum - (45 if preserve_faint_strokes else 51)))
+    dark_floor = 75
+
+    out = bytearray(n)
+    span = max(1, base_cutoff - dark_floor)
+    for i in range(n):
+        rv = r_bytes[i]
+        gv = g_bytes[i]
+        bv = b_bytes[i]
+        max_rb = max(rv, bv)
+        min_gb = min(gv, bv)
+        tint = max_rb - min_gb
+        depink = min_gb + (tint * 55 // 100 if tint > 6 else 0)
+
+        if depink >= base_cutoff:
+            out[i] = 255
+        elif depink <= dark_floor:
+            out[i] = 12
+        else:
+            out[i] = 12 + (depink - dark_floor) * 243 // span
+
+    gray = Image.frombytes("L", rgb.size, bytes(out))
+    return Image.merge("RGB", (gray, gray, gray))
+
+
+def auto_trim_whitespace(im: Image.Image, pad: int = 16) -> Image.Image:
+    """Trims pure-white outer margins and adds uniform clean academic padding."""
+    bg = Image.new("RGB", im.size, (255, 255, 255))
+    diff = ImageChops.difference(im.convert("RGB"), bg)
+    bbox = diff.getbbox()
+    if not bbox:
+        return im
+    framed_crop = im.crop(bbox)
+    framed = Image.new("RGB", (framed_crop.width + pad * 2, framed_crop.height + pad * 2), (255, 255, 255))
+    framed.paste(framed_crop, (pad, pad))
+    return framed
+
+
+def _row_ink_stats(gray: Image.Image, x0: int, x1: int) -> tuple[list[int], list[int]]:
+    """Returns per-row (ink_pixel_count, horizontal_ink_span) within [x0, x1)."""
+    w, h = gray.size
+    raw = gray.tobytes()
+    counts = [0] * h
+    spans = [0] * h
+    for y in range(h):
+        row_off = y * w
+        first_x = -1
+        last_x = -1
+        cnt = 0
+        for x in range(x0, x1):
+            if raw[row_off + x] < 220:
+                cnt += 1
+                if first_x < 0:
+                    first_x = x
+                last_x = x
+        counts[y] = cnt
+        spans[y] = (last_x - first_x + 1) if first_x >= 0 else 0
+    return counts, spans
+
+
+def _col_ink_counts(gray: Image.Image, y0: int, y1: int) -> list[int]:
+    """Returns per-column ink pixel count within [y0, y1)."""
+    w, _ = gray.size
+    raw = gray.tobytes()
+    cols = [0] * w
+    for y in range(y0, y1):
+        row_off = y * w
+        for x in range(w):
+            if raw[row_off + x] < 220:
+                cols[x] += 1
+    return cols
+
+
+def smart_refine_figure_crop(full_page_im: Image.Image, seed_bbox: BoundingBox) -> Image.Image:
+    """Refines an LLM seed bounding box using pixel-level whitespace valleys & UI-chrome stripping.
+
+    1. Cleans watermarks on the full page first so background == pure white (255).
+    2. Expands seed_bbox outward whenever an edge cuts through non-white ink (e.g. clipped axis labels or bottom table row).
+    3. Strips top Bluebook 'Mark for Review' / dashed header bands and bottom stray paragraph text lines separated by whitespace valleys.
+    """
+    cleaned_page = clean_watermark_and_whiten(full_page_im, preserve_faint_strokes=True)
+    gray = cleaned_page.convert("L")
+    w, h = gray.size
+
+    # Initial pixel box from [0..1000] seed
+    x0 = max(0, int(seed_bbox.xmin * w / 1000) - 12)
+    x1 = min(w, int(seed_bbox.xmax * w / 1000) + 12)
+    y0 = max(0, int(seed_bbox.ymin * h / 1000) - 6)
+    y1 = min(h, int(seed_bbox.ymax * h / 1000) + 8)
+
+    # Guard against left-pane SPR divider bar (around x ≈ 0.48w..0.51w) if figure is strictly on right half
+    if seed_bbox.xmin >= 490:
+        x0 = max(int(0.505 * w), x0)
+
+    counts, spans = _row_ink_stats(gray, x0, x1)
+
+    # Step A: Expand y1 DOWNWARD ONLY if seed ymax cut through ink or landed within 5px of clipped tick labels
+    if any(c > 2 for c in counts[max(y0, y1 - 3) : min(h, y1 + 6)]):
+        max_expand_down = min(h, y1 + int(0.10 * h))
+        cur_y = y1
+        consecutive_white = 0
+        while cur_y < max_expand_down:
+            if counts[cur_y] <= 2:
+                consecutive_white += 1
+                if consecutive_white >= 11:
+                    cur_y -= consecutive_white
+                    break
+            else:
+                consecutive_white = 0
+            cur_y += 1
+        y1 = max(y0 + 20, min(h, cur_y + 2))
+
+    # Step B: Expand y0 UPWARD slightly ONLY if y0 cuts directly through the top border/arrow of the figure
+    min_expand_up = max(int(0.04 * h), y0 - int(0.05 * h))
+    while y0 > min_expand_up and counts[y0] > 2:
+        if y0 < int(0.17 * h) and spans[y0] > int(0.40 * w):
+            break
+        y0 -= 1
+
+    # Step C: Strip detached wide top Bluebook UI chrome ('Mark for Review' / dashed rule '- - - -')
+    # NEVER strip narrow figure labels (like 'b' above a parallel line) or non-landscape top content!
+    box_w = max(1, x1 - x0)
+    is_landscape = w > int(h * 1.15)
+    for _ in range(3):
+        while y0 < y1 - 20 and counts[y0] <= 2:
+            y0 += 1
+        band_end = y0
+        max_band_span = 0
+        while band_end < y1 and counts[band_end] > 2:
+            max_band_span = max(max_band_span, spans[band_end])
+            band_end += 1
+        band_h = band_end - y0
+        gap_end = band_end
+        while gap_end < y1 and counts[gap_end] <= 2:
+            gap_end += 1
+        gap_h = gap_end - band_end
+        remaining_h = y1 - gap_end
+
+        is_wide_dashed_rule = (
+            band_h <= 10 and gap_h >= 3 and max_band_span >= int(0.45 * box_w) and y0 < int(0.20 * h)
+        )
+        is_landscape_header_chrome = (
+            is_landscape
+            and band_h <= 34
+            and gap_h >= 1
+            and max_band_span >= int(0.20 * box_w)
+            and y0 < int(0.165 * h)
+        )
+        if remaining_h >= 45 and (is_wide_dashed_rule or is_landscape_header_chrome):
+            y0 = gap_end
+        else:
+            break
+
+    # Step D: Strip detached bottom paragraph text lines if seed_bbox overshot below the figure
+    # Scan the bottom 35% of [y0, y1] for a wide whitespace valley (>= 20px) where everything below consists only of text-height bands (<= 34px)
+    while y1 > y0 + 20 and counts[y1 - 1] <= 2:
+        y1 -= 1
+    search_top = y0 + int((y1 - y0) * 0.58)
+    y_cursor = y1
+    candidate_cut: int | None = None
+    while y_cursor > search_top:
+        # Measure ink band ending at y_cursor
+        b_start = y_cursor
+        while b_start > y0 and counts[b_start - 1] > 2:
+            b_start -= 1
+        b_h = y_cursor - b_start
+        if b_h > 36:
+            # Hit the main figure body — stop scanning upward!
+            break
+        g_start = b_start
+        while g_start > y0 and counts[g_start - 1] <= 2:
+            g_start -= 1
+        g_h = b_start - g_start
+        if g_h >= 20 and (g_start - y0) >= 70:
+            candidate_cut = g_start
+        y_cursor = g_start
+    if candidate_cut is not None:
+        y1 = candidate_cut
+
+    # Step E: Expand x0 / x1 horizontally if axis labels (like '-4' or 'x' arrow label) touch the side edges!
+    cols = _col_ink_counts(gray, y0, y1)
+    min_x = int(0.505 * w) if seed_bbox.xmin >= 490 else 8
+    while x0 > min_x and cols[x0] > 0:
+        x0 -= 1
+    # Also bridge tiny 1-6px gap to a detached minus sign or 'x' character right outside x0/x1
+    for _ in range(8):
+        if x0 > min_x and any(cols[max(min_x, x0 - 6) : x0]):
+            x0 -= 6
+            while x0 > min_x and cols[x0] > 0:
+                x0 -= 1
+        if x1 < w - 8 and any(cols[x1 : min(w - 8, x1 + 6)]):
+            x1 += 6
+            while x1 < w - 8 and cols[x1] > 0:
+                x1 += 1
+
+    cropped = cleaned_page.crop((max(0, x0 - 4), max(0, y0 - 4), min(w, x1 + 4), min(h, y1 + 4)))
+    return auto_trim_whitespace(cropped, pad=16)
+
+
+def crop_normalized_bbox(
+    im: Image.Image,
+    bbox: BoundingBox,
+    clean_watermarks: bool = True,
+    preserve_faint_strokes: bool = False,
+    margin_norm: int = 8,
+    smart_figure_snap: bool = False,
+) -> Image.Image:
+    """Crops a [0..1000] normalized bounding box from an image and cleans watermarks."""
+    if smart_figure_snap and clean_watermarks:
+        return smart_refine_figure_crop(im, bbox)
+
+    w, h = im.size
+    ymin = max(0, bbox.ymin - margin_norm)
+    xmin = max(0, bbox.xmin - margin_norm)
+    ymax = min(1000, bbox.ymax + margin_norm)
+    xmax = min(1000, bbox.xmax + margin_norm)
+
+    px0 = int(xmin * w / 1000)
+    py0 = int(ymin * h / 1000)
+    px1 = int(xmax * w / 1000)
+    py1 = int(ymax * h / 1000)
+
+    sub = im.crop((px0, py0, max(px0 + 16, px1), max(py0 + 16, py1)))
+    if clean_watermarks:
+        sub = clean_watermark_and_whiten(sub, preserve_faint_strokes=preserve_faint_strokes)
+        sub = auto_trim_whitespace(sub, pad=16)
+    return sub
+
+
+def save_png(im: Image.Image, dest: Path) -> str:
+    """Saves RGB image as optimized PNG and returns normalized POSIX relative/absolute path."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    im.save(dest, format="PNG", optimize=True)
+    return dest.as_posix()
